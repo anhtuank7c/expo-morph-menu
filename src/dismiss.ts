@@ -19,8 +19,8 @@ import { useMorph } from './MorphProvider';
 
 export type MorphDismissOptions = {
   /**
-   * Ghi đè `config.closeMenuOnDismiss` cho lần đóng này. `true`: menu thu về
-   * nút sau khi full screen đóng. `false`: menu vẫn mở. Bỏ trống: theo config.
+   * Ghi đè `config.closeMenuOnDismiss` cho lần đóng này. `true`: vỏ thu thẳng
+   * mượt về nút FAB. `false`: vỏ thu về card và giữ menu mở. Bỏ trống: theo config.
    */
   closeMenu?: boolean;
 };

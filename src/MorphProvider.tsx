@@ -4,6 +4,7 @@
  *  menu    0 → 1   FAB nở thành card            (overlay sở hữu)
  *  sheet   0 → 1   card nở thành full screen    (route sở hữu)
  *  origin  rect    card ở đâu lúc push          (overlay ghi, route đọc)
+ *  fabOrigin rect  FAB ở đâu                    (overlay ghi, route đọc khi thu thẳng về FAB)
  *  handoff HANDOFF ai đang hiện card            (cả hai ghi, xem constants.ts)
  *
  * Kèm cấu hình đã resolve, màu theo chế độ sáng/tối, danh sách item, bố cục
@@ -36,7 +37,11 @@ export type MorphContextValue = {
   menu: SharedValue<number>;
   sheet: SharedValue<number>;
   origin: SharedValue<Rect>;
+  /** Rect của nút FAB (để vỏ full screen thu thẳng về FAB khi đóng luôn menu). */
+  fabOrigin: SharedValue<Rect>;
   handoff: SharedValue<number>;
+  /** true khi vỏ đang thu thẳng về nút FAB thay vì dừng lại ở card menu. */
+  returningToFab: SharedValue<boolean>;
   items: MorphItem[];
   list: ListLayout;
   config: MorphConfig;
@@ -50,8 +55,8 @@ export type MorphContextValue = {
   /** Item vừa được chọn (để báo trong onSheetDismissed). */
   selectedRef: React.MutableRefObject<MorphItem | null>;
   /** Overlay đăng ký hàm đồng bộ state JS khi full screen đã đóng xong. */
-  registerSheetDismissed: (fn: () => void) => void;
-  sheetDismissed: () => void;
+  registerSheetDismissed: (fn: (closedMenu?: boolean) => void) => void;
+  sheetDismissed: (closedMenu?: boolean) => void;
   /**
    * Ghi đè `closeMenuOnDismiss` cho LẦN ĐÓNG KẾ TIẾP: -1 = theo config,
    * 0 = giữ menu mở, 1 = thu menu về nút. Đặt bởi `useMorphDismiss`, đọc và
@@ -110,7 +115,9 @@ export function MorphProvider({
   const sheet = useSharedValue(0);
   const handoff = useSharedValue<number>(HANDOFF.MENU);
   const origin = useSharedValue<Rect>(EMPTY_RECT);
-  const dismissedRef = useRef<(() => void) | null>(null);
+  const fabOrigin = useSharedValue<Rect>(EMPTY_RECT);
+  const returningToFab = useSharedValue(false);
+  const dismissedRef = useRef<((closedMenu?: boolean) => void) | null>(null);
   const selectedRef = useRef<MorphItem | null>(null);
   const closeMenuOverride = useSharedValue(-1);
   const dismissFnRef = useRef<(() => void) | null>(null);
@@ -167,11 +174,11 @@ export function MorphProvider({
     [],
   );
 
-  const registerSheetDismissed = useCallback((fn: () => void) => {
+  const registerSheetDismissed = useCallback((fn: (closedMenu?: boolean) => void) => {
     dismissedRef.current = fn;
   }, []);
-  const sheetDismissed = useCallback(() => {
-    dismissedRef.current?.();
+  const sheetDismissed = useCallback((closedMenu?: boolean) => {
+    dismissedRef.current?.(closedMenu);
   }, []);
 
   const registerDismiss = useCallback((fn: (() => void) | null) => {
@@ -188,7 +195,9 @@ export function MorphProvider({
       menu,
       sheet,
       origin,
+      fabOrigin,
       handoff,
+      returningToFab,
       items,
       list,
       config,
@@ -210,7 +219,9 @@ export function MorphProvider({
       menu,
       sheet,
       origin,
+      fabOrigin,
       handoff,
+      returningToFab,
       items,
       list,
       config,

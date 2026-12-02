@@ -4,6 +4,16 @@ All notable changes to this package are listed here. The format follows [Keep a 
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-02
+
+### Changed
+
+- Dismissing a full-screen route with `closeMenuOnDismiss: true` or `dismiss({ closeMenu: true })` now morphs the sheet directly back into the floating button in one continuous spring motion, crossfading the trigger icon and button surface inside the shrinking shell instead of collapsing to the menu card first.
+
+### Fixed
+
+- Fixed a native Reanimated 4 timing issue where `usePreventRemove` read a stale `closeMenuOverride` value on the JS thread immediately after `dismiss({ closeMenu: true })`, causing the sheet to stop briefly at the floating menu card before collapsing to the FAB. Dismiss handoff state is now resolved atomically on the UI thread via `runOnUI`.
+
 ## [0.2.1] - 2026-11-29
 
 ### Changed
@@ -38,7 +48,8 @@ First public release.
 - Web support through React Native Web.
 - Light and dark color sets (`LIGHT_COLORS`, `DARK_COLORS`) and `DEFAULT_CONFIG`.
 
-[Unreleased]: https://github.com/anhtuank7c/expo-morph-menu/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/anhtuank7c/expo-morph-menu/compare/v0.2.2...HEAD
+[0.2.2]: https://github.com/anhtuank7c/expo-morph-menu/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/anhtuank7c/expo-morph-menu/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/anhtuank7c/expo-morph-menu/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/anhtuank7c/expo-morph-menu/releases/tag/v0.1.0

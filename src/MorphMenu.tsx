@@ -35,13 +35,13 @@ import { useSafeAreaFrame, useSafeAreaInsets } from 'react-native-safe-area-cont
 
 import { ARRIVED, HANDOFF, MENU_SETTLED } from './constants';
 import { metrics, restShadow, rowAt } from './geometry';
-import { renderIcon } from './icon';
 import { RowContent, RowSeparator } from './MenuFace';
 import { useMorph } from './MorphProvider';
 import { haptics } from './optional';
 import { animatedShadow, shadowSpec, staticShadowStyle } from './shadow';
 import { resolveSurface, surfaceFor } from './Surface';
-import type { MorphHighlightProps, MorphTriggerProps } from './types';
+import { DefaultTrigger } from './Trigger';
+import type { MorphHighlightProps } from './types';
 import { overlayOpacity } from './visibility';
 import { useWebKey } from './web';
 
@@ -79,7 +79,9 @@ export function MorphMenu({
     menu,
     sheet,
     origin,
+    fabOrigin,
     handoff,
+    returningToFab,
     items,
     list,
     config,
@@ -133,6 +135,12 @@ export function MorphMenu({
   );
   const right = geo.side === 'right';
 
+  // Luôn giữ rect FAB mới nhất để vỏ full screen thu thẳng về đúng vị trí FAB
+  // (kể cả khi mở qua deep link hoặc cửa sổ đổi kích thước lúc sheet đang mở).
+  useEffect(() => {
+    fabOrigin.value = geo.fab;
+  }, [fabOrigin, geo.fab]);
+
   // Có slot Background thì bề mặt là View trong suốt, nền do người dùng vẽ.
   const Background = components.Background;
   const surface = useMemo(() => {
@@ -179,26 +187,28 @@ export function MorphMenu({
     (arrived, was) => {
       if (!arrived || was) return;
       const o = closeMenuOverride.value;
-      if (o === 1 || (o === -1 && closeOnDismiss)) {
+      if (returningToFab.value || o === 1 || (o === -1 && closeOnDismiss)) {
         if (menu.value > 0.5) menu.value = withSpring(0, spring);
       } else {
         scrimGate.value = withTiming(1, { duration: 200 });
       }
     },
     // Reanimated 4 only reads the dependency list on web; on native it warns.
-    Platform.OS === 'web' ? [closeOnDismiss, spring, closeMenuOverride] : undefined,
+    Platform.OS === 'web' ? [closeOnDismiss, spring, closeMenuOverride, returningToFab] : undefined,
   );
 
   // Route gọi khi đã pop xong: chỉ đồng bộ state JS. Không đụng `menu.value`
   // để khỏi restart spring giữa chừng (mất vận tốc → khựng).
-  const onSheetDismissed = useCallback(() => {
-    const o = closeMenuOverride.value;
-    const closeMenu = o === 1 || (o === -1 && closeOnDismiss);
-    closeMenuOverride.value = -1;
-    hovered.value = -1;
-    setMode(closeMenu ? 'closed' : 'open');
-    if (closeMenu) callbacks.onClose?.();
-  }, [hovered, closeOnDismiss, callbacks, closeMenuOverride]);
+  const onSheetDismissed = useCallback(
+    (closedMenu?: boolean) => {
+      const closeMenu = closedMenu ?? closeOnDismiss;
+      closeMenuOverride.value = -1;
+      hovered.value = -1;
+      setMode(closeMenu ? 'closed' : 'open');
+      if (closeMenu) callbacks.onClose?.();
+    },
+    [hovered, closeOnDismiss, callbacks, closeMenuOverride],
+  );
 
   /* --- ẩn / hiện FAB --------------------------------------------------------
      Chỉ ẩn khi menu đóng. Đang mở mà bị yêu cầu ẩn (ví dụ deep link sang màn
@@ -259,6 +269,8 @@ export function MorphMenu({
       callbacks.onSelect?.(item);
       selectedRef.current = item;
       origin.value = geo.card;
+      fabOrigin.value = geo.fab;
+      returningToFab.value = false;
       // Lần đóng trước để handoff ở RETURNING (xem MorphSheetLayout).
       handoff.value = HANDOFF.MENU;
       hovered.value = -1;
@@ -266,7 +278,20 @@ export function MorphMenu({
       setMode('route');
       router.push(item.href);
     },
-    [items, config.haptics, callbacks, selectedRef, geo, origin, router, hovered, scrimGate, handoff],
+    [
+      items,
+      config.haptics,
+      callbacks,
+      selectedRef,
+      geo,
+      origin,
+      fabOrigin,
+      returningToFab,
+      router,
+      hovered,
+      scrimGate,
+      handoff,
+    ],
   );
 
   const hitTest = useCallback(
@@ -546,48 +571,13 @@ function DefaultHighlight({ colors }: MorphHighlightProps) {
   return <View style={[styles.highlightFill, { backgroundColor: colors.highlight }]} />;
 }
 
-/** Trigger mặc định: `fabIcon` (hoặc dấu "+"), mờ + xoay 45° khi mở. */
-function DefaultTrigger({ progress, colors }: MorphTriggerProps) {
-  const { fabIcon } = useMorph();
-  const style = useAnimatedStyle(() => ({
-    opacity: interpolate(progress.value, [0, 0.4], [1, 0], Extrapolation.CLAMP),
-    transform: [
-      { scale: interpolate(progress.value, [0, 0.4], [1, 0.5], Extrapolation.CLAMP) },
-      { rotate: `${interpolate(progress.value, [0, 0.4], [0, 45], Extrapolation.CLAMP)}deg` },
-    ],
-  }));
-  return (
-    <Animated.View style={[styles.center, style]}>
-      {fabIcon != null ? (
-        renderIcon(fabIcon, { size: 26, color: colors.fabIcon })
-      ) : (
-        <Plus color={colors.fabIcon} />
-      )}
-    </Animated.View>
-  );
-}
-
-/** Dấu "+" mặc định, vẽ bằng View để không phụ thuộc thư viện icon. */
-function Plus({ color }: { color: string }) {
-  return (
-    <View style={styles.plus}>
-      <View style={[styles.plusBar, { backgroundColor: color }]} />
-      <View style={[styles.plusBar, styles.plusBarV, { backgroundColor: color }]} />
-    </View>
-  );
-}
-
 const styles = StyleSheet.create({
   box: { position: 'absolute', left: 0, top: 0, overflow: 'hidden' },
   fabLayer: { position: 'absolute', bottom: 0, alignItems: 'center', justifyContent: 'center' },
-  center: { alignItems: 'center', justifyContent: 'center' },
   list: { position: 'absolute', bottom: 0 },
   fixedSurface: { position: 'absolute', bottom: 0 },
   // top: 0 vì translateY dùng offsets tính từ mép trên card (đã gồm padding).
   highlight: { position: 'absolute', left: 6, right: 6, top: 0 },
   highlightFill: { flex: 1, borderRadius: 14 },
   hit: { position: 'absolute' },
-  plus: { width: 20, height: 20, alignItems: 'center', justifyContent: 'center' },
-  plusBar: { position: 'absolute', width: 20, height: 2.5, borderRadius: 1.25 },
-  plusBarV: { transform: [{ rotate: '90deg' }] },
 });

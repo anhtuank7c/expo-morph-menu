@@ -21,8 +21,9 @@
  * native, back cứng Android, deep link đầy đủ.
  *
  * Mở: vỏ nở từ đúng rect card menu ra full screen.
- * Đóng: vỏ thu về đúng rect card; menu ở lại mở hay thu tiếp về FAB là do
- * `config.closeMenuOnDismiss`.
+ * Đóng: vỏ thu về đúng rect card (khi giữ menu mở), hoặc thu thẳng mượt về
+ * nút FAB trong một chuyển động liền mạch (khi `config.closeMenuOnDismiss`
+ * là `true` hoặc `dismiss({ closeMenu: true })`).
  */
 
 import { Stack, useNavigation, usePreventRemove } from 'expo-router';
@@ -34,9 +35,12 @@ import Animated, {
   interpolate,
   interpolateColor,
   runOnJS,
+  runOnUI,
   useAnimatedStyle,
+  useDerivedValue,
   useSharedValue,
   withSpring,
+  withTiming,
 } from 'react-native-reanimated';
 import {
   SafeAreaFrameContext,
@@ -45,13 +49,14 @@ import {
   useSafeAreaInsets,
 } from 'react-native-safe-area-context';
 
-import { HANDOFF } from './constants';
+import { ARRIVED, HANDOFF } from './constants';
 import { fallbackOrigin, restShadow, sheetRect } from './geometry';
 import { MenuFace } from './MenuFace';
 import { useMorph } from './MorphProvider';
 import { SettledContext } from './settled';
 import { animatedShadow, shadowSpec, staticShadowStyle } from './shadow';
 import { resolveSurface } from './Surface';
+import { DefaultTrigger } from './Trigger';
 import { shellOpacity } from './visibility';
 import { useWebKey } from './web';
 
@@ -93,9 +98,12 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
   const screenFrame = useSafeAreaFrame();
   const { width: W, height: H } = screenFrame;
   const {
+    menu,
     sheet,
     origin,
+    fabOrigin,
     handoff,
+    returningToFab,
     config,
     colors,
     spring,
@@ -104,8 +112,12 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
     selectedRef,
     sheetDismissed,
     registerDismiss,
+    closeMenuOverride,
   } = useMorph();
   const { Background, Backdrop } = components;
+  const Trigger = components.Trigger ?? DefaultTrigger;
+  const closeOnDismiss = config.closeMenuOnDismiss;
+  const fabSize = config.layout.fabSize;
   const insets = useSafeAreaInsets();
   const navigation = useNavigation();
 
@@ -119,8 +131,9 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
   const innerInsets = floating ? NO_INSETS : insets;
   const innerFrame = floating ? cardFrame : screenFrame;
 
-  /** Khi true, thôi chặn và cho điều hướng đi tiếp. */
-  const [allowLeave, setAllowLeave] = useState(false);
+  /** Khác `null` thì thôi chặn và cho điều hướng đi tiếp; boolean = có đóng luôn menu về FAB không. */
+  const [leaveClosedMenu, setLeaveClosedMenu] = useState<boolean | null>(null);
+  const allowLeave = leaveClosedMenu !== null;
   /** Chỉ mount nội dung nặng khi vỏ đã đứng yên. */
   const [settled, setSettled] = useState(false);
   const repeatRef = useRef<(() => void) | null>(null);
@@ -128,6 +141,12 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
   const leavingRef = useRef(false);
   /** Cử chỉ đã tự chạy spring đóng trên UI thread (xem `release`). */
   const gestureClosing = useSharedValue(false);
+  /**
+   * 0 = đích thu về là card menu (`origin`); 1 = đích thu về là nút FAB
+   * (`fabOrigin`). Khi đang full screen (sheet ≥ 0.98) đổi thẳng sang 1 không
+   * gây nhảy hình; nếu đóng giữa chừng lúc đang mở thì chuyển mượt trong 120ms.
+   */
+  const fabBlend = useSharedValue(0);
   /** translation lúc cử chỉ kích hoạt (đã vượt activeOffset). */
   const dragStart = useSharedValue(0);
   /** Quãng ngón tay đi từ lúc kích hoạt tới mép màn = co từ 1 về 0. */
@@ -141,6 +160,7 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
      mới biến mất (trace: FLICKER).                                          */
   useLayoutEffect(() => {
     if (Platform.OS !== 'web') return;
+    returningToFab.value = false;
     if (handoff.value === HANDOFF.MENU || handoff.value === HANDOFF.RETURNING) {
       handoff.value = HANDOFF.ROUTE;
     }
@@ -152,6 +172,8 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
   useEffect(() => {
     // Deep link mở lại sau một lần đóng: handoff còn RETURNING từ lần trước.
     if (handoff.value === HANDOFF.RETURNING) handoff.value = HANDOFF.MENU;
+    returningToFab.value = false;
+    fabBlend.value = 0;
     sheet.value = 0;
     sheet.value = withSpring(1, spring, (finished) => {
       'worklet';
@@ -167,9 +189,9 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
     };
     // spring đổi giữa chừng không chạy lại animation vào màn.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sheet, handoff]);
+  }, [sheet, handoff, returningToFab, fabBlend]);
 
-  /* --- ra màn: chặn unmount, thu về card, rồi mới cho đi tiếp -------------
+  /* --- ra màn: chặn unmount, thu về card hoặc thẳng về FAB, rồi cho đi tiếp
      Mọi đường thoát — nút đóng, back cứng, router.back(), vuốt cạnh, kéo
      xuống — đều chảy qua đây, nên chỉ có một chỗ lo việc đảo chiều morph.  */
   const disablePrevention = usePreventRemove(!allowLeave, ({ repeat }) => {
@@ -180,16 +202,39 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
     // KHÔNG hoãn nội dung lại (setSettled(false)): React sẽ gỡ cây nặng đúng
     // frame đầu của animation đóng — chính là cú khựng. Nội dung đang mờ dần
     // theo `contentStyle`, cứ để nguyên cho tới lúc pop.
-    handoff.value = HANDOFF.RETURNING;
-    // Nhả tay từ cử chỉ: spring đóng đã chạy sẵn trên UI thread, mang theo
-    // vận tốc ngón tay. Chạy lại ở đây sẽ reset vận tốc về 0 → khựng.
-    if (gestureClosing.value) return;
-    sheet.value = withSpring(0, spring, (finished) => {
+    // Chạy trên UI thread để đọc đúng `closeMenuOverride` vừa ghi từ
+    // `dismiss({ closeMenu: true })`: trên Reanimated 4 native, ghi `.value` từ
+    // JS được xếp hàng sang UI thread nên đọc ngay ở JS sẽ ra giá trị cũ `-1`
+    // (khiến vỏ thu về card rồi mới đóng menu, bị khựng ở floating menu).
+    runOnUI(() => {
       'worklet';
-      if (!finished) return;
-      // `handoff` CỐ Ý giữ nguyên RETURNING, kể cả sau unmount (xem cleanup).
-      runOnJS(setAllowLeave)(true);
-    });
+      // Nhả tay từ cử chỉ: spring đóng và đích thu về đã chạy sẵn trên UI thread,
+      // mang theo vận tốc ngón tay. Chạy lại ở đây sẽ reset vận tốc về 0 → khựng.
+      if (gestureClosing.value) {
+        handoff.value = HANDOFF.RETURNING;
+        return;
+      }
+      const o = closeMenuOverride.value;
+      const willClose = o === 1 || (o === -1 && closeOnDismiss);
+      const toFab = willClose && fabOrigin.value.w > 0 && sheet.value > ARRIVED;
+      returningToFab.value = toFab;
+      if (toFab) {
+        fabBlend.value = sheet.value >= 0.98 ? 1 : withTiming(1, { duration: 120 });
+        // Đặt overlay về FAB ngay khi vỏ còn phủ kín (iOS) / overlay đang ẩn
+        // (Android, web), để lúc vỏ chạm FAB hai lớp trùng khít và không khựng.
+        menu.value = 0;
+      } else {
+        fabBlend.value = 0;
+        if (origin.value.w > 0) menu.value = 1;
+      }
+      handoff.value = HANDOFF.RETURNING;
+      sheet.value = withSpring(0, spring, (finished) => {
+        'worklet';
+        if (!finished) return;
+        // `handoff` CỐ Ý giữ nguyên RETURNING, kể cả sau unmount (xem cleanup).
+        runOnJS(setLeaveClosedMenu)(willClose);
+      });
+    })();
   });
 
   /* Web: usePreventRemove còn chặn cả việc tải lại / đóng tab (beforeunload)
@@ -217,11 +262,11 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
   }, []);
 
   useEffect(() => {
-    if (!allowLeave) return;
-    sheetDismissed(); // đồng bộ state JS của overlay
+    if (leaveClosedMenu === null) return;
+    sheetDismissed(leaveClosedMenu); // đồng bộ state JS của overlay
     callbacks.onSheetDismissed?.(selectedRef.current);
     repeatRef.current?.();
-  }, [allowLeave, sheetDismissed, callbacks, selectedRef]);
+  }, [leaveClosedMenu, sheetDismissed, callbacks, selectedRef]);
 
   const goBack = useCallback(() => {
     if (__DEV__ && !navigation.canGoBack()) {
@@ -267,7 +312,6 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
      mới goBack() → usePreventRemove ở trên (chỉ ghi nhận, không chạy lại
      spring). Spring xong thì cho điều hướng đi tiếp.                       */
   const { edgeSwipe, dragDown } = config.dismiss;
-  const finishGestureClose = useCallback(() => setAllowLeave(true), []);
 
   // useMemo: không có nó, mỗi lần layout re-render lại tạo gesture mới và
   // GestureDetector phải gắn lại handler.
@@ -278,28 +322,44 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
     // overlay của đường đóng thường, nên không có frame lệch.
     const begin = (position: number, translation: number, extent: number) => {
       'worklet';
+      if (gestureClosing.value || handoff.value === HANDOFF.RETURNING) return;
       dragStart.value = translation; // trừ quãng activeOffset: không nhảy cóc
       dragTravel.value = Math.max(extent - position, MIN_TRAVEL);
+      const o = closeMenuOverride.value;
+      const willClose = o === 1 || (o === -1 && closeOnDismiss);
+      const toFab = willClose && fabOrigin.value.w > 0;
+      returningToFab.value = toFab;
+      if (toFab) {
+        fabBlend.value = sheet.value >= 0.98 ? 1 : withTiming(1, { duration: 120 });
+        menu.value = 0;
+      } else {
+        fabBlend.value = 0;
+        if (origin.value.w > 0) menu.value = 1;
+      }
     };
     const follow = (translation: number) => {
       'worklet';
-      if (gestureClosing.value) return;
+      if (gestureClosing.value || handoff.value === HANDOFF.RETURNING) return;
       const d = Math.max(translation - dragStart.value, 0);
       sheet.value = Math.max(1 - d / dragTravel.value, 0);
     };
     const release = (velocity: number) => {
       'worklet';
-      if (gestureClosing.value) return;
+      if (gestureClosing.value || handoff.value === HANDOFF.RETURNING) return;
       // Vận tốc ngón tay (px/s) → vận tốc của `sheet` (đơn vị/s).
       const v = -velocity / dragTravel.value;
       if (sheet.value < DISMISS_AT || velocity > FLING_VELOCITY) {
         // Chạy spring đóng NGAY trên UI thread, không đợi JS xử lý goBack
         // (bản dev có thể trễ cả trăm ms — vỏ đứng im lúc vừa nhả tay).
+        const willClose =
+          returningToFab.value ||
+          closeMenuOverride.value === 1 ||
+          (closeMenuOverride.value === -1 && closeOnDismiss);
         gestureClosing.value = true;
         handoff.value = HANDOFF.RETURNING;
         sheet.value = withSpring(0, { ...spring, velocity: v }, (finished) => {
           'worklet';
-          if (finished) runOnJS(finishGestureClose)();
+          if (finished) runOnJS(setLeaveClosedMenu)(willClose);
         });
         // Xếp hàng trước callback trên: usePreventRemove nhận `repeat` trước.
         runOnJS(goBack)();
@@ -328,13 +388,19 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
 
     return Gesture.Race(edge, drag);
   }, [
+    menu,
     sheet,
+    origin,
+    fabOrigin,
     handoff,
+    returningToFab,
+    fabBlend,
+    closeMenuOverride,
+    closeOnDismiss,
     gestureClosing,
     dragStart,
     dragTravel,
     goBack,
-    finishGestureClose,
     edgeSwipe,
     dragDown,
     atStackRoot,
@@ -364,24 +430,31 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
 
   const shell = useAnimatedStyle(() => {
     const p = sheet.value;
-    const o = origin.value.w > 0 ? origin.value : fallbackOrigin(W, H, cardRadius);
-    const i = (a: number, b: number) => interpolate(p, [0, 1], [a, b], Extrapolation.CLAMP);
-    // Vỏ mang đúng shadow của card ở p ≈ 0, để lúc cắt sang overlay shadow
+    const cardO = origin.value.w > 0 ? origin.value : fallbackOrigin(W, H, cardRadius);
+    const fabO = fabOrigin.value.w > 0 ? fabOrigin.value : cardO;
+    const b = fabBlend.value;
+    const ox = cardO.x + (fabO.x - cardO.x) * b;
+    const oy = cardO.y + (fabO.y - cardO.y) * b;
+    const ow = cardO.w + (fabO.w - cardO.w) * b;
+    const oh = cardO.h + (fabO.h - cardO.h) * b;
+    const or = cardO.r + (fabO.r - cardO.r) * b;
+    const i = (a: number, targetVal: number) => interpolate(p, [0, 1], [a, targetVal], Extrapolation.CLAMP);
+    // Vỏ mang đúng shadow của card/FAB ở p ≈ 0, để lúc cắt sang overlay shadow
     // không đổi. Giữa chừng tắt (bounds đổi mỗi frame).
     const shadow = restShadow(p);
     return {
-      width: i(o.w, TW),
-      height: i(o.h, TH),
-      borderRadius: i(o.r, TR),
-      transform: [{ translateX: i(o.x, TX) }, { translateY: i(o.y, TY) }],
+      width: i(ow, TW),
+      height: i(oh, TH),
+      borderRadius: i(or, TR),
+      transform: [{ translateX: i(ox, TX) }, { translateY: i(oy, TY) }],
       backgroundColor: interpolateColor(p, [0, 0.4], [cardColor, sheetColor]),
       ...animatedShadow(shadowSpecValue, shadow),
-      // Chiều về: đục hoàn toàn tới khi trùng card rồi cắt sang overlay.
+      // Chiều về: đục hoàn toàn tới khi trùng card/FAB rồi cắt sang overlay.
       opacity: shellOpacity(handoff.value, p),
     };
   });
 
-  /* Nội dung màn và mặt menu crossfade BÊN TRONG vỏ (một lớp, không lệch
+  /* Nội dung màn và mặt menu/FAB crossfade BÊN TRONG vỏ (một lớp, không lệch
      nhau), hai khoảng gối lên nhau để vỏ không lúc nào là khối trống.
 
      Safe area: nội dung là khung W × H cố định neo góc trên-trái vỏ. Khi vỏ
@@ -396,14 +469,24 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
     ],
   }));
 
+  const triggerProgress = useDerivedValue(() => (fabBlend.value > 0 ? sheet.value : 1));
+
   // Nền card của người dùng trên vỏ: đầy ở p ≈ 0 (trùng card), mờ hết khi vỏ
-  // đã đủ lớn để nền sheet thay thế.
-  const backgroundStyle = useAnimatedStyle(() => ({
-    opacity: interpolate(sheet.value, [0, 0.4], [1, 0], Extrapolation.CLAMP),
+  // đã đủ lớn để nền sheet thay thế. Khi thu thẳng về FAB, dùng variant 'menu'
+  // (tại progress = 0 là nền của FAB, kể cả khi màu FAB khác màu card).
+  const sheetBgStyle = useAnimatedStyle(() => ({
+    opacity: (1 - fabBlend.value) * interpolate(sheet.value, [0, 0.4], [1, 0], Extrapolation.CLAMP),
+  }));
+  const fabBgStyle = useAnimatedStyle(() => ({
+    opacity: fabBlend.value * interpolate(sheet.value, [0, 0.4], [1, 0], Extrapolation.CLAMP),
   }));
 
   const faceStyle = useAnimatedStyle(() => ({
-    opacity: interpolate(sheet.value, [0.15, 0.5], [1, 0], Extrapolation.CLAMP),
+    opacity: (1 - fabBlend.value) * interpolate(sheet.value, [0.15, 0.5], [1, 0], Extrapolation.CLAMP),
+  }));
+
+  const triggerLayerStyle = useAnimatedStyle(() => ({
+    opacity: fabBlend.value,
   }));
 
   const backdrop = useAnimatedStyle(() => ({
@@ -452,9 +535,14 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
           }}
         >
           {Background && (
-            <Animated.View style={[StyleSheet.absoluteFill, backgroundStyle]} pointerEvents="none">
-              <Background variant="sheet" progress={sheet} colors={colors} />
-            </Animated.View>
+            <>
+              <Animated.View style={[StyleSheet.absoluteFill, sheetBgStyle]} pointerEvents="none">
+                <Background variant="sheet" progress={sheet} colors={colors} />
+              </Animated.View>
+              <Animated.View style={[StyleSheet.absoluteFill, fabBgStyle]} pointerEvents="none">
+                <Background variant="menu" progress={triggerProgress} colors={colors} />
+              </Animated.View>
+            </>
           )}
 
           {/* Kích thước CỐ ĐỊNH — navigator không bị đo lại mỗi frame. */}
@@ -479,6 +567,17 @@ export function MorphSheetLayout({ children, screenOptions }: MorphSheetLayoutPr
               khi vỏ co/giãn mặt này gần như đứng yên tại chỗ. */}
           <Animated.View style={[StyleSheet.absoluteFill, faceStyle]} pointerEvents="none">
             <MenuFace />
+          </Animated.View>
+
+          {/* Mặt FAB (Trigger): chỉ hiện khi vỏ thu thẳng về nút FAB, căn giữa
+              trong khối đang co lại để trùng khít với nút FAB khi chạm đích. */}
+          <Animated.View
+            style={[StyleSheet.absoluteFill, styles.fabCenter, triggerLayerStyle]}
+            pointerEvents="none"
+          >
+            <View style={[styles.fabCenter, { width: fabSize, height: fabSize }]}>
+              <Trigger progress={triggerProgress} size={fabSize} colors={colors} />
+            </View>
           </Animated.View>
         </Animated.View>
       </GestureDetector>
@@ -513,4 +612,5 @@ function SafeArea({
 const styles = StyleSheet.create({
   shell: { position: 'absolute', left: 0, top: 0, overflow: 'hidden' },
   fixed: { position: 'absolute', left: 0, top: 0 },
+  fabCenter: { alignItems: 'center', justifyContent: 'center' },
 });

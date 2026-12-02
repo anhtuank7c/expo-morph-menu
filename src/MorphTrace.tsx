@@ -40,7 +40,7 @@ export type MorphTraceProps = {
 
 /** Công cụ gỡ lỗi: ghi trạng thái morph từng frame ra console (`[morph] …`). */
 export function MorphTrace({ enabled = true }: MorphTraceProps) {
-  const { menu, sheet, handoff } = useMorph();
+  const { menu, sheet, handoff, returningToFab } = useMorph();
   const prev = useSharedValue({ m: -1, s: -1, h: -1, ov: -1, sh: -1, f: 0 });
 
   useFrameCallback((frame) => {
@@ -48,6 +48,7 @@ export function MorphTrace({ enabled = true }: MorphTraceProps) {
     const m = menu.value;
     const s = sheet.value;
     const h = handoff.value;
+    const toFab = returningToFab.value;
     const ov = overlayOpacity(h, s);
     const sh = shellOpacity(h, s);
     const p = prev.value;
@@ -59,21 +60,23 @@ export function MorphTrace({ enabled = true }: MorphTraceProps) {
       Math.abs(sh - p.sh) > 1e-3;
     if (!changed) return;
     const jumped = p.ov >= 0 && (Math.abs(ov - p.ov) > 0.5 || Math.abs(sh - p.sh) > 0.5);
-    // Ba cú nhảy CÓ CHỦ ĐÍCH, đều xảy ra khi vỏ nằm trùng khít card (s≈0,
-    // m≈1) nên mắt không thấy:
+    // Các cú nhảy CÓ CHỦ ĐÍCH, đều xảy ra khi vỏ nằm trùng khít card (s≈0,
+    // m≈1) hoặc trùng khít FAB (s≈0, m≈0, toFab=true) nên mắt không thấy:
     //   MENU → ROUTE      route vừa layout, overlay nhường chỗ cho vỏ.
-    //   RETURNING (cắt)   vỏ chạm card, nhường lại cho overlay.
+    //   RETURNING (cắt)   vỏ chạm card (hoặc FAB), nhường lại cho overlay.
     //   RETURNING → MENU  commit lần mới; vỏ cũ đã unmount, vỏ mới chưa có.
     //   RETURNING → ROUTE như trên + vỏ mới đã có ngay (web, cùng một lượt JS).
-    const aligned = Math.abs(s) < 0.01 && m > 0.99;
+    const atCard = Math.abs(s) < 0.01 && m > 0.99;
+    const atFab = Math.abs(s) < 0.01 && toFab && m < 0.01;
     const expected =
-      aligned &&
-      ((p.h === HANDOFF.MENU && h === HANDOFF.ROUTE) ||
-        (p.h === HANDOFF.RETURNING && h === HANDOFF.RETURNING) ||
-        (p.h === HANDOFF.RETURNING && h === HANDOFF.MENU) ||
-        // Web: commit (→ MENU) và useLayoutEffect của vỏ (→ ROUTE) chạy cùng
-        // một lượt JS, tracer thấy thẳng RETURNING → ROUTE.
-        (p.h === HANDOFF.RETURNING && h === HANDOFF.ROUTE));
+      (atCard &&
+        ((p.h === HANDOFF.MENU && h === HANDOFF.ROUTE) ||
+          (p.h === HANDOFF.RETURNING && h === HANDOFF.RETURNING && !toFab) ||
+          (p.h === HANDOFF.RETURNING && h === HANDOFF.MENU) ||
+          // Web: commit (→ MENU) và useLayoutEffect của vỏ (→ ROUTE) chạy cùng
+          // một lượt JS, tracer thấy thẳng RETURNING → ROUTE.
+          (p.h === HANDOFF.RETURNING && h === HANDOFF.ROUTE))) ||
+      (atFab && p.h === HANDOFF.RETURNING && h === HANDOFF.RETURNING);
     // Khoảng cách tới frame trước (ms). > 25ms nghĩa là UI thread đã bỏ lỡ ít
     // nhất một vsync — jank, khác với flicker do logic.
     const dt = frame.timeSincePreviousFrame ?? 16;

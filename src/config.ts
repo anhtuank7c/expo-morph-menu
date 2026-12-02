@@ -55,7 +55,7 @@ export type MorphConfig = {
   /**
    * Đóng full screen xong có đóng luôn morph menu không.
    * false (mặc định): vỏ thu về card rồi dừng ở đó, menu vẫn mở.
-   * true: card thu tiếp về FAB.
+   * true: vỏ thu thẳng mượt về nút FAB trong một chuyển động liền mạch.
    */
   closeMenuOnDismiss: boolean;
   /** Góc neo FAB + card. */
